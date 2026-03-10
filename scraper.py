@@ -1235,9 +1235,58 @@ def apply_filters(
     return within_radius, current_radius
 
 
+def normalize_address_for_dedupe(address: str) -> str:
+    text = (address or "").lower()
+    text = text.replace(",", " " ).replace(".", " ")
+    # Remove common unit markers from base address text.
+    text = re.sub(r"\b(?:unit|apt|apartment|suite|#)\s*[a-z0-9-]+\b", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def extract_unit_for_dedupe(address: str) -> str:
+    text = (address or "").lower().strip()
+
+    # Explicit unit markers: "unit 5", "apt 203", "suite 3B", "#12"
+    match = re.search(r"\b(?:unit|apt|apartment|suite|#)\s*([a-z0-9-]+)\b", text)
+    if match:
+        return match.group(1)
+
+    # Leading unit format like "5 - 196 Robert Street ..."
+    match = re.match(r"^\s*([a-z0-9-]+)\s*-\s*\d", text)
+    if match:
+        return match.group(1)
+
+    return ""
+
+
+def content_dedupe_key(item: Listing) -> tuple[str, str, int, int]:
+    normalized_address = normalize_address_for_dedupe(item.address)
+    unit = extract_unit_for_dedupe(item.address)
+    return (normalized_address, unit, int(item.bedrooms), int(item.price))
+
+
 def insert_new_listings(conn: sqlite3.Connection, listings: Iterable[Listing]) -> list[Listing]:
+    existing_signatures = {
+        content_dedupe_key(
+            Listing(
+                source=str(row[0]),
+                address=str(row[1]),
+                bedrooms=int(row[2]),
+                price=int(row[3]),
+                url=str(row[4]),
+            )
+        )
+        for row in conn.execute("SELECT source, address, bedrooms, price, url FROM listings").fetchall()
+    }
+
     new_rows: list[Listing] = []
+    seen_signatures = set(existing_signatures)
     for item in listings:
+        signature = content_dedupe_key(item)
+        if signature in seen_signatures:
+            # Duplicate content (same normalized address/unit/bedrooms/price), even if URL differs.
+            continue
         try:
             conn.execute(
                 """
@@ -1247,6 +1296,7 @@ def insert_new_listings(conn: sqlite3.Connection, listings: Iterable[Listing]) -
                 (item.source, item.address, item.bedrooms, item.price, item.url),
             )
             new_rows.append(item)
+            seen_signatures.add(signature)
         except sqlite3.IntegrityError:
             # Duplicate URL: already saved in a previous run.
             continue
